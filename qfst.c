@@ -302,48 +302,112 @@ int qfst_write_block(qfst *fs, uint16_t b, const uint8_t *buf, uint32_t len)
 ** Return negative errno values exactly as qfst.h describes.
 */
 
-/*
-** TODO: qfst_chain (spec "Storing a File"; used by read_file and
-** delete_file, and the model for check_qfs).
-** Starting at e->starting_block, follow the FAT for exactly
-** n = ceil(file_size / B) blocks and store their numbers in a malloc'd
-** array. Check every step and return -EUCLEAN if:
-**   - a block number is 0 (reserved) or >= total_blocks,
-**   - a block's FAT entry is 0x0000 (free),
-**   - a block is visited twice (a loop), or
-**   - 0xFFFF appears before the last block, or the last block's entry
-**     isn't 0xFFFF.
-** An empty file has n = 0: still malloc at least 1 entry so the caller
-** can always free() it.
-*/
 int qfst_chain(qfst *fs, const qfst_direntry *e, uint16_t **blocks,
                uint32_t *n)
 {
-    (void)fs;
-    (void)e;
-    (void)blocks;
-    (void)n;
-    return -ENOSYS;
+    uint32_t count = qfst_blocks_needed(fs, e->file_size);
+    uint16_t *chain = malloc((count > 0 ? count : 1) * sizeof(uint16_t));
+    if (chain == NULL)
+        return -ENOMEM;
+
+    if (count == 0) {
+        if (e->starting_block != QFST_NO_BLOCK) {
+            free(chain);
+            return -EUCLEAN;
+        }
+        *blocks = chain;
+        *n = 0;
+        return 0;
+    }
+
+    uint16_t N = fs->sb.total_blocks;
+    uint8_t *seen = calloc(N, 1);
+    if (seen == NULL) {
+        free(chain);
+        return -ENOMEM;
+    }
+
+    uint16_t cur = e->starting_block;
+    for (uint32_t i = 0; i < count; i++) {
+        if (cur == 0 || cur >= N || seen[cur]) {
+            free(seen);
+            free(chain);
+            return -EUCLEAN;
+        }
+        seen[cur] = 1;
+        chain[i] = cur;
+
+        uint16_t next = fs->fat[cur];
+        if (next == QFST_FAT_FREE) {
+            free(seen);
+            free(chain);
+            return -EUCLEAN;
+        }
+        if (i < count - 1 && next == QFST_FAT_END) {
+            free(seen);
+            free(chain);
+            return -EUCLEAN;
+        }
+        if (i == count - 1 && next != QFST_FAT_END) {
+            free(seen);
+            free(chain);
+            return -EUCLEAN;
+        }
+        cur = next;
+    }
+
+    free(seen);
+    *blocks = chain;
+    *n = count;
+    return 0;
 }
 
-/*
-** TODO: qfst_read_data (used by read_file, and by a FUSE read).
-** Copy up to `size` bytes of the file, starting `offset` bytes in, into
-** buf; return how many were copied (0 at or past the end of the file).
-** Byte pos of the file is byte pos % B of block chain[pos / B]. Never
-** copy past file_size.
-*/
 long qfst_read_data(qfst *fs, const qfst_direntry *e, uint32_t offset,
                     uint32_t size, uint8_t *buf)
 {
-    (void)fs;
-    (void)e;
-    (void)offset;
-    (void)size;
-    (void)buf;
-    return -ENOSYS;
-}
+    if (offset >= e->file_size || size == 0)
+        return 0;
 
+    uint32_t remaining = e->file_size - offset;
+    if (size < remaining)
+        remaining = size;
+
+    uint16_t *chain = NULL;
+    uint32_t n = 0;
+    int rc = qfst_chain(fs, e, &chain, &n);
+    if (rc < 0)
+        return rc;
+
+    uint32_t B = fs->sb.bytes_per_block;
+    uint8_t *blk = malloc(B);
+    if (blk == NULL) {
+        free(chain);
+        return -ENOMEM;
+    }
+
+    uint32_t copied = 0;
+    while (copied < remaining) {
+        uint32_t pos = offset + copied;
+        uint32_t blk_idx = pos / B;
+        uint32_t in_blk = pos % B;
+
+        rc = qfst_read_block(fs, chain[blk_idx], blk, B);
+        if (rc < 0) {
+            free(blk);
+            free(chain);
+            return rc;
+        }
+
+        uint32_t avail = B - in_blk;
+        uint32_t chunk = (remaining - copied < avail) ? (remaining - copied) : avail;
+        memcpy(buf + copied, blk + in_blk, chunk);
+        copied += chunk;
+    }
+
+    free(blk);
+    free(chain);
+    return (long)copied;
+}
 /*
 ** TODO: qfst_add (spec "Operations: Add a file"; used by write_file).
 ** 1. Check everything first, changing nothing: the name is valid

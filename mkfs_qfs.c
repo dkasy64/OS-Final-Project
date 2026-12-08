@@ -78,22 +78,42 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /*
-    ** TODO: format the image (spec, "Operations: Format").
-    **   1. Build the superblock: fs_type, total_blocks = N,
-    **      available_blocks = N - 1 (block 0 is reserved),
-    **      bytes_per_block = B, 255 and 255 directory entries,
-    **      version = QFST_VERSION, fat_blocks = F, reserved bytes 0, and
-    **      the label (memset the struct to 0 first).
-    **   2. Write it at offset 0, then 8,160 zero bytes for the directory.
-    **   3. Write the FAT at offset 8192: F * B zero bytes, except that
-    **      entry 0 is QFST_FAT_RESERVED (0xFFFE, bytes fe ff).
-    **   Don't touch any data block. Close the file and check for errors.
-    */
-    (void)B;
-    (void)F;
-    (void)N;
-    fprintf(stderr, "mkfs_qfs: formatting is not implemented yet\n");
-    fclose(fp);
-    return 1;
+    qfst_superblock sb;
+    memset(&sb, 0, sizeof(sb));
+    sb.fs_type = QFST_MAGIC;
+    sb.total_blocks = N;
+    sb.available_blocks = N - 1;
+    sb.bytes_per_block = B;
+    sb.total_direntries = QFST_NUM_ENTRIES;
+    sb.available_direntries = QFST_NUM_ENTRIES;
+    sb.version = QFST_VERSION;
+    sb.fat_blocks = F;
+    memcpy(sb.label, label, strlen(label));
+
+    uint8_t dir[QFST_NUM_ENTRIES * sizeof(qfst_direntry)] = {0};
+
+    size_t fat_bytes = (size_t)F * B;
+    uint16_t *fat = calloc(1, fat_bytes);
+    if (fat == NULL) {
+        perror("calloc");
+        fclose(fp);
+        return 1;
+    }
+    fat[0] = QFST_FAT_RESERVED;
+
+    int err = 0;
+    if (fseek(fp, 0, SEEK_SET) != 0 ||
+        fwrite(&sb, sizeof(sb), 1, fp) != 1 ||
+        fwrite(dir, sizeof(dir), 1, fp) != 1 ||
+        fwrite(fat, 1, fat_bytes, fp) != fat_bytes) {
+        perror(argv[1]);
+        err = 1;
+    }
+
+    free(fat);
+    if (fclose(fp) != 0 && !err) {
+        perror(argv[1]);
+        err = 1;
+    }
+    return err;
 }
