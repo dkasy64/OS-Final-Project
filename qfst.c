@@ -466,7 +466,73 @@ int qfst_delete(qfst *fs, const char *name)
 */
 int qfst_undelete(qfst *fs, const char *name)
 {
-    (void)fs;
-    (void)name;
-    return -ENOSYS;
+    if (!qfst_name_valid(name))
+        return -EINVAL;
+
+    qfst_direntry entry;
+    int rc = qfst_find(fs, name, &entry);
+    if (rc >= 0)
+        return -EEXIST;
+    if (rc != -ENOENT)
+        return rc;
+
+    size_t name_len = strlen(name);
+    int matched = 0;
+    for (int i = 0; i < QFST_NUM_ENTRIES; i++) {
+        rc = qfst_read_entry(fs, i, &entry);
+        if (rc < 0)
+            return rc;
+        if ((unsigned char)entry.filename[0] != QFST_ENTRY_DELETED)
+            continue;
+
+        size_t saved_len = strnlen(entry.filename + 1,
+                                   sizeof(entry.filename) - 1);
+        if (saved_len != name_len - 1 ||
+            memcmp(entry.filename + 1, name + 1, name_len - 1) != 0)
+            continue;
+        matched = 1;
+
+        uint32_t n = qfst_blocks_needed(fs, entry.file_size);
+        uint32_t start = entry.starting_block;
+        if (n > 0) {
+            uint32_t end = start + n;
+            if (start == 0 || end > fs->sb.total_blocks)
+                continue;
+
+            int available = 1;
+            for (uint32_t b = start; b < end; b++) {
+                if (fs->fat[b] != QFST_FAT_FREE) {
+                    available = 0;
+                    break;
+                }
+            }
+            if (!available)
+                continue;
+        }
+
+        if (n > fs->sb.available_blocks ||
+            fs->sb.available_direntries == 0)
+            return -EUCLEAN;
+
+        for (uint32_t j = 0; j < n; j++) {
+            uint32_t b = start + j;
+            fs->fat[b] = (j + 1 < n) ? (uint16_t)(b + 1)
+                                     : QFST_FAT_END;
+        }
+        fs->sb.available_blocks -= (uint16_t)n;
+        fs->dirty = 1;
+        rc = qfst_sync(fs);
+        if (rc < 0)
+            return rc;
+
+        entry.filename[0] = name[0];
+        rc = qfst_write_entry(fs, i, &entry);
+        if (rc < 0)
+            return rc;
+        fs->sb.available_direntries--;
+        fs->dirty = 1;
+        return i;
+    }
+
+    return matched ? -EBUSY : -ENOENT;
 }

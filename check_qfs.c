@@ -73,8 +73,17 @@ int main(int argc, char *argv[])
         perror(argv[1]);
         return 2;
     }
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        perror(argv[1]);
+        fclose(fp);
+        return 2;
+    }
     long size = ftell(fp);
+    if (size < 0) {
+        perror(argv[1]);
+        fclose(fp);
+        return 2;
+    }
 
     /* ---------------- 1. Superblock ---------------- */
     qfst_superblock sb;
@@ -93,11 +102,23 @@ int main(int argc, char *argv[])
 
     uint16_t eB, eF, eN;                   /* expected from the size */
     int geom_ok = (qfst_geometry(size, &eB, &eF, &eN) == 0);
-    /*
-    ** TODO (SUPERBLOCK): if !geom_ok, report that the size isn't a legal
-    ** QFS-T size; otherwise compare bytes_per_block, fat_blocks, and
-    ** total_blocks with eB, eF, and eN. Also check total_direntries.
-    */
+    if (!geom_ok) {
+        report("SUPERBLOCK", "image size %ld is not a legal QFS-T size",
+               size);
+    } else {
+        if (sb.bytes_per_block != eB)
+            report("SUPERBLOCK", "bytes_per_block is %u, expected %u",
+                   sb.bytes_per_block, eB);
+        if (sb.fat_blocks != eF)
+            report("SUPERBLOCK", "fat_blocks is %u, expected %u",
+                   sb.fat_blocks, eF);
+        if (sb.total_blocks != eN)
+            report("SUPERBLOCK", "total_blocks is %u, expected %u",
+                   sb.total_blocks, eN);
+    }
+    if (sb.total_direntries != QFST_NUM_ENTRIES)
+        report("SUPERBLOCK", "total_direntries is %u, expected %u",
+               sb.total_direntries, QFST_NUM_ENTRIES);
 
     /*
     ** Decide which geometry to check the rest with. Use the superblock's
@@ -132,12 +153,19 @@ int main(int argc, char *argv[])
         return 2;
     }
 
-    /*
-    ** TODO (FAT): entry 0 must be QFST_FAT_RESERVED; entries 1 .. N-1
-    ** must be 0x0000, 0xFFFF, or a valid block (valid_block); entries
-    ** N .. fat_entries-1 must all be 0.
-    */
-    (void)fat_entries;
+    if (fat[0] != QFST_FAT_RESERVED)
+        report("FAT", "entry 0 is 0x%04x, expected 0x%04x",
+               fat[0], QFST_FAT_RESERVED);
+    for (uint32_t b = 1; b < N; b++) {
+        if (fat[b] != QFST_FAT_FREE && fat[b] != QFST_FAT_END &&
+            !valid_block(fat[b], N))
+            report("FAT", "entry %u has impossible value 0x%04x",
+                   b, fat[b]);
+    }
+    for (uint32_t b = N; b < fat_entries; b++) {
+        if (fat[b] != 0)
+            report("FAT", "entry %u past the last block is not zero", b);
+    }
 
     /* ---------------- 6. Directory names ---------------- */
     qfst_direntry dir[QFST_NUM_ENTRIES];
@@ -158,7 +186,10 @@ int main(int argc, char *argv[])
         in_use[i] = 0;
         if (first == QFST_ENTRY_UNUSED) {
             free_entries++;
-            /* TODO (DIRECTORY): is the whole entry 0? */
+            static const qfst_direntry zero_entry = {0};
+            if (memcmp(e, &zero_entry, sizeof(*e)) != 0)
+                report("DIRECTORY",
+                       "entry %d is marked unused but is not all zero", i);
             continue;
         }
         if (first == QFST_ENTRY_DELETED) {
@@ -168,11 +199,27 @@ int main(int argc, char *argv[])
         in_use[i] = 1;
 
         /*
-        ** TODO (DIRECTORY): report an invalid name (no NUL in the 23
-        ** bytes, or !qfst_name_valid) and a name equal to an earlier
-        ** in-use entry's. (Above, also report a never-used entry that
-        ** isn't all zeros.)
+        ** Report an invalid name (no NUL in the 23 bytes, or
+        ** !qfst_name_valid) and a name equal to an earlier in-use entry's.
         */
+        const char *name_end = memchr(e->filename, '\0', sizeof(e->filename));
+        if (name_end == NULL || !qfst_name_valid(e->filename))
+            report("DIRECTORY", "entry %d has an invalid name", i);
+
+        if (name_end != NULL) {
+            for (int j = 0; j < i; j++) {
+                if (!in_use[j])
+                    continue;
+                if (memchr(dir[j].filename, '\0',
+                           sizeof(dir[j].filename)) != NULL &&
+                    strcmp(e->filename, dir[j].filename) == 0) {
+                    report("DIRECTORY",
+                           "entry %d duplicates the name in entry %d",
+                           i, j);
+                    break;
+                }
+            }
+        }
     }
 
     /* ---------------- 3 and 4. Chains and ownership ---------------- */
@@ -182,43 +229,125 @@ int main(int argc, char *argv[])
     ** different owner is cross-linked.
     */
     int *owner = malloc(N * sizeof(int));
-    if (owner == NULL) {
+    int *seen = malloc(N * sizeof(int));
+    if (owner == NULL || seen == NULL) {
         perror("malloc");
+        free(seen);
+        free(owner);
         free(fat);
         fclose(fp);
         return 2;
     }
-    for (uint32_t b = 0; b < N; b++)
+    for (uint32_t b = 0; b < N; b++) {
         owner[b] = -1;
+        seen[b] = -1;
+    }
 
-    /*
-    ** TODO (CHAIN, CROSSLINK): for each in-use entry i, with
-    ** n = ceil(file_size / B):
-    **   - n == 0: its starting block must be 0xFFFF.
-    **   - otherwise walk exactly n steps from starting_block, stopping at
-    **     the first problem: a block that isn't valid, a free block, or
-    **     one already owned by i (a loop) -> CHAIN; a block owned by
-    **     another entry -> CROSSLINK (keep walking); 0xFFFF before step n,
-    **     or no 0xFFFF at step n -> CHAIN. Set owner[b] = i as you go.
-    */
+    for (int i = 0; i < QFST_NUM_ENTRIES; i++) {
+        if (!in_use[i])
+            continue;
 
-    /*
-    ** TODO (LOST, COUNT): count the free blocks (FAT entry 0) among 1 ..
-    ** N-1, and the in-use blocks whose owner is still -1 (LOST: report
-    ** once, with the count). Then compare available_blocks with the free
-    ** blocks and available_direntries with free_entries (COUNT).
-    */
-    (void)in_use;            /* remove these (void) lines once you use them */
-    (void)free_entries;
-    (void)valid_block;
-    (void)report;
-    fprintf(stderr, "check_qfs: some checks are still TODOs\n");
+        const qfst_direntry *e = &dir[i];
+        uint32_t n = e->file_size / B + (e->file_size % B != 0);
+        if (n == 0) {
+            if (e->starting_block != QFST_NO_BLOCK)
+                report("CHAIN", "entry %d is empty but starts at block %u",
+                       i, e->starting_block);
+            continue;
+        }
+
+        uint32_t current = e->starting_block;
+        for (uint32_t step = 0; step < n; step++) {
+            if (!valid_block(current, N)) {
+                report("CHAIN", "entry %d has invalid block %u at step %u",
+                       i, current, step + 1);
+                break;
+            }
+            if (fat[current] == QFST_FAT_FREE) {
+                report("CHAIN", "entry %d uses free block %u", i, current);
+                break;
+            }
+            if (seen[current] == i) {
+                report("CHAIN", "entry %d loops at block %u", i, current);
+                break;
+            }
+            seen[current] = i;
+
+            if (owner[current] == -1)
+                owner[current] = i;
+            else if (owner[current] != i)
+                report("CROSSLINK", "entries %d and %d both use block %u",
+                       owner[current], i, current);
+
+            uint32_t next = fat[current];
+            if (step + 1 == n) {
+                if (next != QFST_FAT_END)
+                    report("CHAIN",
+                           "entry %d's chain continues past its %u block(s)",
+                           i, n);
+                break;
+            }
+            if (next == QFST_FAT_END) {
+                report("CHAIN", "entry %d's chain ends before block %u of %u",
+                       i, step + 2, n);
+                break;
+            }
+            current = next;
+        }
+    }
+
+    uint32_t free_blocks = 0;
+    uint32_t lost_blocks = 0;
+    size_t lost_capacity = (size_t)N * 8 + 1;
+    char *lost_list = malloc(lost_capacity);
+    if (lost_list == NULL) {
+        perror("malloc");
+        free(seen);
+        free(owner);
+        free(fat);
+        fclose(fp);
+        return 2;
+    }
+    size_t lost_used = 0;
+    for (uint32_t b = 1; b < N; b++) {
+        if (fat[b] == QFST_FAT_FREE) {
+            free_blocks++;
+        } else if (owner[b] == -1) {
+            int written = snprintf(lost_list + lost_used,
+                                   lost_capacity - lost_used,
+                                   "%s%u", lost_blocks ? ", " : "", b);
+            if (written < 0 || (size_t)written >=
+                               lost_capacity - lost_used) {
+                fprintf(stderr, "Error: can't format lost block list\n");
+                free(lost_list);
+                free(seen);
+                free(owner);
+                free(fat);
+                fclose(fp);
+                return 2;
+            }
+            lost_used += (size_t)written;
+            lost_blocks++;
+        }
+    }
+    if (lost_blocks > 0)
+        report("LOST", "%u block(s) are in use but belong to no file (%s)",
+               lost_blocks, lost_list);
+    free(lost_list);
+
+    if (sb.available_blocks != free_blocks)
+        report("COUNT", "available_blocks is %u, expected %u",
+               sb.available_blocks, free_blocks);
+    if (sb.available_direntries != free_entries)
+        report("COUNT", "available_direntries is %u, expected %u",
+               sb.available_direntries, free_entries);
 
     if (problems == 0)
         printf("No problems found\n");
     else
         printf("%d problem(s) found\n", problems);
 
+    free(seen);
     free(owner);
     free(fat);
     fclose(fp);
