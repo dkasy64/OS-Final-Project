@@ -170,3 +170,16 @@ library does the real work:
   when the file is closed, replace the file with `qfst_delete` then
   `qfst_add`. Call `qfst_sync` after each change, since FUSE keeps the
   image open until you unmount.
+
+Members: Dawit Kasy, Hayden Ward, and Thomas Mitropoulos
+
+Contributions:
+Thomas: mkfs_qfs.c, list_information.c, and read_file.c
+Dawit: write_file.c and delete_file.c
+Hayden: undelete_file.c and check_qfs.c
+
+When can undelete be trusted: 
+Undelete can be trusted only when the file is known to have occupied consecutive blocks and those blocks have not been 
+reused or overwritten since deletion; the filesystem checks only that the guessed run is currently free, not that it was the 
+original chain. Files written to a freshly formatted image are contiguous with this lowest-numbered-first allocator, but 
+deletions can leave gaps that cause later files to be fragmented, so undelete can succeed and still recover incorrect data.
