@@ -525,9 +525,36 @@ int qfst_add(qfst *fs, const char *name, const uint8_t *data,
 */
 int qfst_delete(qfst *fs, const char *name)
 {
-    (void)fs;
-    (void)name;
-    return -ENOSYS;
+    qfst_direntry e;
+
+    /* 1. Check everything first; change nothing. */
+    int idx = qfst_find(fs, name, &e);
+    if (idx < 0)
+        return idx;                     /* -ENOENT, or an I/O error */
+
+    uint16_t *blocks = NULL;
+    uint32_t n = 0;
+    int rc = qfst_chain(fs, &e, &blocks, &n);
+    if (rc < 0)
+        return rc;                      /* damaged chain: nothing changed */
+
+    /* 2. Mark the entry deleted: first byte only, written FIRST. */
+    e.filename[0] = (char)QFST_ENTRY_DELETED;
+    rc = qfst_write_entry(fs, idx, &e);
+    if (rc < 0) {
+        free(blocks);
+        return rc;
+    }
+
+    /* 3. Free the chain and update both counts (written at close). */
+    for (uint32_t i = 0; i < n; i++)
+        fs->fat[blocks[i]] = QFST_FAT_FREE;
+    free(blocks);
+
+    fs->sb.available_blocks += n;
+    fs->sb.available_direntries++;
+    fs->dirty = 1;
+    return 0;
 }
 
 /*
